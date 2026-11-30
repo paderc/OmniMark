@@ -29,6 +29,9 @@ def ssim(a, b):
         scores.append(valid.mean())
     return float(np.mean(scores))
 
+def score(ref, test):
+
+    return
 
 def compare(ref, test):
     return {"PSNR(dB)": psnr(ref, test), "SSIM": ssim(ref, test), "MSE": mse(ref, test)}

@@ -6,6 +6,11 @@ def _to_rgb(image):
     return image.convert("RGB")
 
 
+def to_rgb(image):
+    """Public alias for the canonical RGB converter."""
+    return _to_rgb(image)
+
+
 def _near_white(alpha):
     """Slightly randomised near-white colour; channels are clipped to 0-255."""
     return tuple(min(255, 255 + 50 - randint(0, 100)) for _ in range(3)) + (alpha,)
@@ -98,3 +103,13 @@ def _detect_strokes(
     positive = distance[clean > 0]
     stroke_width = max(1.0, float(np.percentile(positive, 90) * 2.0))
     return clean, stroke_width
+
+
+def detect_white_strokes(rgb_u8, kernel_frac=0.05, max_cover=0.30, min_cc_frac=1e-4):
+    """Public wrapper around _detect_strokes.
+
+    Detects bright, approximately white strokes using multi-space top-hat.
+    Returns (mask_u8, stroke_width_est_px).
+    """
+    return _detect_strokes(rgb_u8, kernel_frac=kernel_frac,
+                           max_cover=max_cover, min_cc_frac=min_cc_frac)

@@ -3,8 +3,9 @@ from __future__ import annotations
 import functools
 import math
 import random
+from dataclasses import replace
 from itertools import cycle
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 import cv2
 import numpy as np
@@ -12,8 +13,13 @@ from PIL import Image, ImageChops, ImageDraw
 
 from . import ColorUtils, TextUtils
 from . import ProofWatermarks as pw
+from .ProofWatermarks import Params
 
-Renderer = Callable[..., "tuple[Image.Image, Image.Image]"]
+# Every renderer takes (image, params) and returns (watermarked, mask).
+# `params` is a ProofWatermarks.Params (a plain dict is accepted and normalised).
+# Angle is clockwise degrees; `count` is the density ("amount").
+ParamsLike = "Params | Mapping[str, Any]"
+Renderer = Callable[[Image.Image, ParamsLike], "tuple[Image.Image, Image.Image]"]
 
 
 # ---------- shared helpers ----------
@@ -55,14 +61,12 @@ def _median_for_region(
     return (value, value, value)
 
 
-def _compose(base: Image.Image, mask: Image.Image, rgb, opacity: float,
-             holes: float, seed: int | None) -> tuple[Image.Image, Image.Image]:
-    """Paint `mask` in `rgb` at `opacity` over `base`, punching holes first."""
-    opacity = min(1.0, max(0.0, float(opacity)))
+def _compose(base: Image.Image, mask: Image.Image, rgb, p: Params) -> tuple[Image.Image, Image.Image]:
+    """Paint `mask` in `rgb` at `p.opacity` over `base`, punching holes first."""
     overlay = Image.new("RGBA", base.size, (*rgb, 0))
-    overlay.putalpha(mask.point(lambda v: round(v * opacity)))
-    if holes > 0:
-        overlay = pw.punch_holes(overlay, min(1.0, float(holes)), seed)
+    overlay.putalpha(mask.point(lambda v: round(v * p.opacity)))
+    if p.holes > 0:
+        overlay = pw.punch_holes(overlay, p)
     marked = Image.alpha_composite(base.convert("RGBA"), overlay).convert("RGB")
     return marked, overlay.getchannel("A")
 
@@ -93,102 +97,33 @@ def _stamp_text(mask: Image.Image, text: str, font, cx: float, cy: float, angle:
 
 # holes
 
-def hole_maker(wm_image: Image.Image, hole: float = 0.15, seed: int | None = 0,
-               size: float = 1.0, **_old_options: Any) -> Image.Image:
+def hole_maker(wm_image: Image.Image, params: ParamsLike) -> Image.Image:
     """Punch little holes into watermark text so pattern-matching attacks miss it.
+
+    Uses params.holes, params.hole_size and params.seed.
     """
+    p = pw.normalize_params(params)
     if wm_image.mode in ("L", "1", "LA", "RGBA"):
         source = wm_image.convert("RGBA" if wm_image.mode in ("LA", "RGBA") else "L")
-        return pw.punch_holes(source, hole, seed, size)
+        return pw.punch_holes(source, p)
 
     from .Attack import _detect_strokes  # imported here: Attack may import this module
     rgb = np.array(ColorUtils._to_rgb(wm_image))
     mask, _ = _detect_strokes(rgb)
     strokes = (np.asarray(mask) > 0).astype(np.uint8) * 255
-    holes = pw.hole_mask(strokes, hole, seed, size)[..., None]
+    holes = pw.hole_mask(strokes, p)[..., None]
     background = cv2.medianBlur(rgb, 21).astype(np.float32)
     out = rgb.astype(np.float32) * (1 - holes) + background * holes
     return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
 
-
-# classic watermarkers
-
-def render_pillow_centered(image, watermark, opacity=0.5, rotation=0, amount=1, *, holes=0.0, seed=None):
-    base = ColorUtils._to_rgb(image)
-    w, h = base.size
-    amount = max(1, int(amount))
-    rng = _rng(seed)
-    font_it = cycle(TextUtils._fonts(0.7 * TextUtils._auto_font_size(w, h, watermark, amount)))
-    color = _median_for_region(base, _centre(w, h), randomize=True, jitter=60, invert=True, rng=rng)
-
-    mask = Image.new("L", (w, h), 0)
-    for i in range(amount):
-        for j in range(amount):
-            angle = rotation + rng.random() * 10 - 5
-            cx, cy = (i + 0.5) * w / amount, (j + 0.5) * h / amount
-            _stamp_text(mask, watermark, next(font_it), cx, cy, angle)
-    return _compose(base, mask, color, opacity, holes, seed)
-
-
-def render_opencv_blend(image, watermark, opacity=0.5, rotation=0, amount=1, *, holes=0.0, seed=None):
-    base = ColorUtils._to_rgb(image)
-    w, h = base.size
-    amount = max(1, int(amount))
-    scale = TextUtils._auto_font_size(w, h, watermark, amount) / 50.0
-    thickness = max(1, int(scale * 2))
-    face = cv2.FONT_HERSHEY_SIMPLEX
-    color = _median_for_region(base, _centre(w, h), randomize=True, jitter=60, invert=True, rng=_rng(seed))
-
-    # One patch, rotated once, stamped into every cell (the old code warped the
-    # full frame once per cell; the result is the same).
-    (tw, th), baseline = cv2.getTextSize(watermark, face, scale, thickness)
-    R = math.ceil(math.hypot(tw, th + 2 * baseline) / 2 + thickness) + 2
-    patch = np.zeros((2 * R + 1, 2 * R + 1), np.uint8)
-    cv2.putText(patch, watermark, (int(R - tw / 2), int(R + th / 2)), face, scale, 255, thickness, cv2.LINE_AA)
-    patch = cv2.warpAffine(patch, cv2.getRotationMatrix2D((R, R), rotation, 1.0), patch.shape[::-1])
-
-    mask = np.zeros((h, w), np.uint8)
-    for i in range(amount):
-        for j in range(amount):
-            x = round((i + 0.5) * w / amount) - R
-            y = round((j + 0.5) * h / amount) - R
-            l, t, r, b = max(0, x), max(0, y), min(w, x + patch.shape[1]), min(h, y + patch.shape[0])
-            if r > l and b > t:
-                mask[t:b, l:r] = np.maximum(mask[t:b, l:r], patch[t - y:b - y, l - x:r - x])
-    return _compose(base, Image.fromarray(mask), color, opacity, holes, seed)
-
-
-def render_pillow_tiled_diagonal(image, watermark, opacity=0.5, rotation=30, amount=4, *, holes=0.0, seed=None):
-    base = ColorUtils._to_rgb(image)
-    w, h = base.size
-    amount = max(1, int(amount))
-    diag = int(math.hypot(w, h))
-    row_h = diag / amount
-    font = TextUtils._font(TextUtils._auto_font_size(w, h, watermark, amount))
-    step_x = max(int(font.getlength(watermark + "    ")), 1)
-    color = _median_for_region(base, _centre(w, h), randomize=True, jitter=60, invert=True, rng=_rng(seed))
-
-    sheet = Image.new("L", (diag, diag), 0)
-    d = ImageDraw.Draw(sheet)
-    for r in range(amount):
-        y = int((r + 0.5) * row_h)
-        start = -((r % 2) * step_x // 2)
-        for x in range(start, diag, step_x):
-            d.text((x, y), watermark, fill=255, anchor="lm", font=font)
-    sheet = sheet.rotate(rotation, resample=Image.BICUBIC)
-    left, top = (diag - w) // 2, (diag - h) // 2
-    return _compose(base, sheet.crop((left, top, left + w, top + h)), color, opacity, holes, seed)
-
-
-# presets
-
+# Each preset is a set of Params field overrides (already in normalised form).
 PRESETS: dict[str, dict[str, Any]] = {
-    "Event proof": {"pattern": "cross", "layers": "pattern,banner,block,caption"},
-    "Stock lattice": {"pattern": "lattice", "layers": "pattern,block,caption"},
-    "Stock band": {"pattern": "band", "layers": "pattern,block,caption"},
-    "Diagonal rows": {"pattern": "rows", "layers": "pattern,caption"},
-    "Wave lines": {"pattern": "waves", "layers": "pattern,block"},
-    "Border frame": {"pattern": "frame", "layers": "pattern,block"},
+    "Event proof": {"pattern": ("cross",), "layers": ("pattern", "banner", "block", "caption")},
+    "Stock lattice": {"pattern": ("lattice",), "layers": ("pattern", "block", "caption")},
+    "Stock band": {"pattern": ("band",), "layers": ("pattern", "block", "caption")},
+    "Diagonal rows": {"pattern": ("rows",), "layers": ("pattern", "caption")},
+    "Wave lines": {"pattern": ("waves",), "layers": ("pattern", "block")},
+    "Border frame": {"pattern": ("frame",), "layers": ("pattern", "block")},
 }
 
 
@@ -198,33 +133,29 @@ def _contrast_color(image: Image.Image) -> str:
     return "#000000" if float(np.median(grey)) > 140 else "#ffffff"
 
 
-def _clockwise(rotation: float) -> float:
-    """main.py rotation (counter-clockwise) to WatermarkParams.angle (clockwise), in [-180, 180]."""
-    return ((-float(rotation) + 180) % 360) - 180
+def params_for(name: str, image: Image.Image, params: ParamsLike) -> "tuple[Params, str] | None":
+    """(Params, method) that ProofWatermarks uses for a preset; None for the classic three.
 
-
-def params_for(name: str, image: Image.Image, text: str, opacity: float = 0.8, rotation: float = 0,
-               amount: int = 3, *, holes: float = 0.0, seed: int | None = None):
-    """(params, method) that ProofWatermarks uses for a preset; None for the classic three.
-
-    Pass the params to ProofWatermarks.watermark_image(image, params, method)
-    to get the same watermark through the TS-compatible front end.
+    The preset overrides pattern/layers/count and sets a contrast colour chosen
+    from the image; everything else (text, logo, opacity, angle, holes, ...) is
+    taken from `params`. Pass the result to ProofWatermarks.watermark_image().
     """
-    amount = max(1, int(amount))
-    common = {"text": text, "opacity": min(1.0, max(0.0, float(opacity))), "angle": _clockwise(rotation),
-              "color": _contrast_color(image), "holes": min(1.0, max(0.0, float(holes))), "seed": seed}
+    p = pw.normalize_params(params)
+    amount = p.count or 3
+    p = replace(p, color=_contrast_color(image))
     if name in PRESETS:
-        return {**common, "count": min(50, amount), **PRESETS[name]}, "proof"
+        return replace(p, count=min(50, amount), **PRESETS[name]), "proof"
     if name == "TS mark":
-        tile = {"mode": "tile", "scale": min(1.0, max(0.05, 0.9 / amount))} if amount > 1 else {}
-        return {**common, **tile}, "mark"
+        if amount > 1:
+            p = replace(p, mode="tile", scale=min(1.0, max(0.05, 0.9 / amount)))
+        return p, "mark"
     return None
 
 
 def _preset(name: str) -> Renderer:
-    def render_preset(image, watermark, opacity=0.8, rotation=0, amount=3, *, holes=0.0, seed=None):
-        params, method = params_for(name, image, watermark, opacity, rotation, amount, holes=holes, seed=seed)
-        marked, mask = pw.watermark_image(ColorUtils._to_rgb(image), params, method)
+    def render_preset(image, params):
+        p, method = params_for(name, image, params)
+        marked, mask = pw.watermark_image(ColorUtils._to_rgb(image), p, method)
         return marked.convert("RGB"), mask
     render_preset.__name__ = "render_" + name.lower().replace(" ", "_")
     return render_preset
@@ -233,9 +164,6 @@ def _preset(name: str) -> Renderer:
 # registry
 
 RENDERERS: dict[str, Renderer] = {
-    "Pillow centered": render_pillow_centered,
-    "OpenCV blend": render_opencv_blend,
-    "Pillow tiled diagonal": render_pillow_tiled_diagonal,
     **{name: _preset(name) for name in PRESETS},
     "TS mark": _preset("TS mark"),
 }
@@ -247,11 +175,6 @@ def _image_only(fn: Renderer) -> Callable[..., Image.Image]:
         return fn(*args, **kwargs)[0]
     return wrapper
 
-
-wm_pillow_centered = _image_only(render_pillow_centered)
-wm_opencv_blend = _image_only(render_opencv_blend)
-wm_pillow_tiled_diagonal = _image_only(render_pillow_tiled_diagonal)
-
 WATERMARKERS: dict[str, Callable[..., Image.Image]] = {name: _image_only(fn) for name, fn in RENDERERS.items()}
 
 
@@ -262,10 +185,10 @@ def mask_from_difference(original: Image.Image, marked: Image.Image, threshold: 
     return Image.fromarray(np.where(np.abs(a - b).max(axis=2) > threshold, 255, 0).astype(np.uint8))
 
 
-def render(name: str, image: Image.Image, text: str, opacity: float = 0.8, rotation: float = 0,
-           amount: int = 3, *, holes: float = 0.0, seed: int | None = None) -> tuple[Image.Image, Image.Image]:
+def render(name: str, image: Image.Image, params: ParamsLike) -> tuple[Image.Image, Image.Image]:
     """(watermarked, mask) for any registry entry; entries added elsewhere get an estimated mask."""
+    params = pw.normalize_params(params)
     if name in RENDERERS:
-        return RENDERERS[name](image, text, opacity, rotation, amount, holes=holes, seed=seed)
-    marked = WATERMARKERS[name](image, text, opacity, rotation, amount)
+        return RENDERERS[name](image, params)
+    marked = WATERMARKERS[name](image, params)
     return marked, mask_from_difference(image, marked)

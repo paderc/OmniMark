@@ -3,41 +3,50 @@ NAME
        ProofWatermarks - layered visible watermarks (event-photo proofs and stock-photo styles)
 
 SYNOPSIS
-       python ProofWatermarks.py <input> <output> [--params <json>] [--method <name>] [--mask <path>] [--logo <path>]
+       python ProofWatermarks.py <input> <output> [--params <json | path.json>] [--mask <path>] [--logo <path>]
 
 DESCRIPTION
-       The file provides two CLI methods and three Python API functions to apply 
-       semi-transparent watermarks. It is driven by a JSON parameter schema
+       The file applies semi-transparent watermarks built from up to four layers
+       (pattern, banner, block, caption). It is driven by a JSON parameter schema
        (`WatermarkParams`), shared with the TypeScript `watermark.ts`.
 
-METHODS (--method)
-       proof   Layered watermark: pattern + banner + block + caption.
-       mark    Single or tiled mark (text or logo). Closest to TS renderer.
+       A single mark (text or logo, single or tiled) is just the `block` layer on
+       its own: use "layers": "block".
 
 OPTIONS (--params JSON keys)
+       --params accepts either inline JSON or the path of a .json file
+       (parsed by `Params.from_json`). In a file, "logo" may be a path to an image
+       (relative to the JSON file).
+
        text              String. The watermark text (e.g., "ACME\n© 2025").
        opacity           Float 0..1. Global transparency. [Default: 0.5]
        scale             Float 0.05..1. Sizes the watermark. [Default: 0.25]
        color             Hex string (e.g., "#ffffff").
        angle             Float -180..180. Clockwise rotation. [Default: 0]
-       mode              "single" | "tile". [Default: "single"], tile only works on `--method mark` (and the `block` layer of `proof`).
-       position          "top-left", "center", "bottom-right", etc. [Default: "bottom-right"]
+       mode              "single" | "tile". [Default: "single"], tile only affects the `block` layer.
+       position          "top-left", "top-right", "bottom-left", "bottom-right", "center".
+                         Placement of the `block` layer. [Default: "bottom-right"]
+       customPosition    {"x": 0..1, "y": 0..1}. Overrides `position`.
+       patternOffset     {"x": 0..1, "y": 0..1}. Tile offset.
        margin            Int. Distance from edge in pixels. [Default: 20]
        shadow            Boolean. Contrast outline. [Default: true]
        spacing           Float 0..5. Gap between tiles. [Default: 0.6]
        stagger           Boolean. Offset alternating rows in tile mode. [Default: true]
-
-EXTRAS (Supported in `proof` method only)
+       format            "jpeg" | "png" | "webp". [Default: source format]
+       quality           Int 1..100. [Default: 90]
        layers            String or list. Any combo of: "pattern", "banner", "block", "caption".
                          [Default: all]
-       pattern           String. "cross", "lattice", "rows", "band", "waves", "frame". 
+       pattern           String or list. "cross", "lattice", "rows", "band", "waves", "frame".
                          [Default: "cross"]
        count             Int 1..50. Density of the pattern. [Default: varies by pattern]
-       holes             Float 0..1. Punches holes in the strokes to defeat template attacks.
-       seed              Int 0 to 4294967295. Makes holes and waves reproducible. 
+       holes             Float 0..1. Hole frequency: 0 = none, 1 = maximum density
+                         (about one hole every two stroke widths along the stroke).
+       hole_size         Float 0..1. Hole diameter relative to local stroke width:
+                         0 = no holes, 1 = diameter about equal to stroke width. [Default: 1.0]
+       seed              Int 0 to 4294967295. Makes holes and waves reproducible.
                          [Default: random]
-       logo              PIL.Image. Replaces the text in the `block` layer. 
-                         (Must be passed via Python API or the --logo CLI flag)
+       logo              Image. Replaces the text in the `block` layer.
+                         (Via the Python API, the --logo CLI flag, or a path in a params file)
 
 QUOTING (Windows PowerShell)
        On PowerShell 5.1, inline JSON on the command line needs two things:
@@ -48,20 +57,24 @@ QUOTING (Windows PowerShell)
        reports "unrecognized arguments: ...".
        Use `python` (direct), not `py -3.14`: the py launcher re-assembles
        the command line and drops the \" escapes.
-       For anything non-trivial, write the params to a .json file instead.
+       For anything non-trivial, write the params to a .json file instead
+       and pass its path to --params.
 
 CLI EXAMPLES (PowerShell 5.1)
-       # Basic text watermark (layered proof style)
+       # Basic text watermark (all layers)
        PS> python ProofWatermarks.py in.jpg out.png --% --params "{\"text\":\"ACME\"}"
 
-       # Text mark, bottom right (sharp/TS style)
-       PS> python ProofWatermarks.py in.jpg out.png --method mark --% --params "{\"text\":\"© ACME\",\"position\":\"bottom-right\"}"
+       # Single text mark, bottom right (block layer only)
+       PS> python ProofWatermarks.py in.jpg out.png --% --params "{\"text\":\"© ACME\",\"layers\":\"block\",\"position\":\"bottom-right\"}"
 
        # Event proof style (X pattern + text + caption bar)
        PS> python ProofWatermarks.py in.jpg out.png --% --params "{\"text\":\"ACME\",\"layers\":\"pattern,block,caption\",\"count\":1,\"opacity\":1.0}"
 
        # Anti-template holes
        PS> python ProofWatermarks.py in.jpg out.png --% --params "{\"text\":\"ACME\",\"holes\":0.15,\"seed\":42}"
+
+       # Params from a file
+       PS> python ProofWatermarks.py in.jpg out.png --params params.json
 
        # Save the watermark mask
        PS> python ProofWatermarks.py in.jpg out.png --% --params "{\"text\":\"ACME\"}" --mask out_mask.png
@@ -77,9 +90,10 @@ import math
 import numbers
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Callable, Iterator, Mapping
+import logging
 
 import cv2
 import numpy as np
@@ -97,7 +111,7 @@ DEFAULTS: dict[str, Any] = {
     "text": "WATERMARK",
     "logo": None,
     "mode": "single",
-    "position": "bottom-right",
+    "position": "center",
     "customPosition": None,
     "patternOffset": None,
     "opacity": 0.5,
@@ -107,13 +121,14 @@ DEFAULTS: dict[str, Any] = {
     "angle": 0,
     "spacing": 0.6,
     "stagger": True,
-    "shadow": True,
+    "shadow": False,
     "format": None,
-    "quality": 90,
+    "quality": 100,
 }
-EXTRAS: dict[str, Any] = {"layers": None, "pattern": "cross", "count": None, "holes": 0,
-                          "seed": None}
-_ALIASES = {"custom_position": "customPosition", "pattern_offset": "patternOffset"}
+EXTRAS: dict[str, Any] = {"layers": None, "pattern": "cross", "count": None,
+                          "holes": 0, "hole_size": 1.0, "seed": None}
+_ALIASES = {"custom_position": "customPosition", "pattern_offset": "patternOffset",
+            "holeSize": "hole_size"}
 _LAYER_ALIASES = {"cross": "pattern"}
 
 PROOF = {
@@ -163,7 +178,13 @@ class Params:
     pattern: tuple[str, ...]
     count: int | None
     holes: float
+    hole_size: float
     seed: int | None
+
+    @staticmethod
+    def from_json(path: str) -> Params:
+        """Read every parameter from a JSON file; missing keys take their defaults."""
+        return normalize_params(load_params(path))
 
     @property
     def rgb(self) -> tuple[int, int, int]:
@@ -179,7 +200,32 @@ class Params:
             "color": self.color, "angle": self.angle, "spacing": self.spacing,
             "stagger": self.stagger, "shadow": self.shadow,
             "format": self.format, "quality": self.quality,
+            "holes": self.holes, "holeSize": self.hole_size,
         }
+
+
+def load_params(path: str | os.PathLike) -> dict[str, Any]:
+    """Load the raw parameter dict from a JSON file (no validation yet).
+
+    A "logo" given as a string is a path to an image, relative to the JSON file;
+    it is read into bytes so `normalize_params` can open it.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Invalid JSON in {path!r}: {e.msg}") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"{path!r} must contain a JSON object")
+    logo = data.get("logo")
+    if isinstance(logo, str) and logo:
+        logo_path = os.path.join(os.path.dirname(os.path.abspath(path)), logo)
+        try:
+            with open(logo_path, "rb") as f:
+                data["logo"] = f.read()
+        except OSError as e:
+            raise ValueError(f"Cannot read logo {logo!r}: {e.strerror}") from e
+    return data
 
 
 def _js_round(v: float) -> int:
@@ -292,6 +338,7 @@ def normalize_params(raw: Mapping[str, Any] | Params | None = None) -> Params:
         pattern=_names(merged["pattern"], PATTERNS, "pattern"),
         count=None if merged["count"] is None else _js_round(_num(merged["count"], "count", 1, 50)),
         holes=_num(merged["holes"], "holes", 0, 1),
+        hole_size=_num(merged["hole_size"], "hole_size", 0, 1),
         seed=None if merged["seed"] is None else int(_num(merged["seed"], "seed", 0, 2**32 - 1)),
     )
 
@@ -299,7 +346,7 @@ def normalize_params(raw: Mapping[str, Any] | Params | None = None) -> Params:
 # drawing helpers
 
 def _hex_rgb(color: str) -> tuple[int, int, int]:
-    h = color[1:]
+    h = color.lstrip("#")
     if len(h) == 3:
         h = "".join(c * 2 for c in h)
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
@@ -342,10 +389,6 @@ def _paint(size: tuple[int, int], coats: list) -> Image.Image:
     return out
 
 
-def _with_opacity(img: Image.Image, opacity: float) -> Image.Image:
-    img = img.convert("RGBA")
-    img.putalpha(img.getchannel("A").point(lambda v: _js_round(v * opacity)))
-    return img
 
 
 def _contain(img: Image.Image, max_w: int, max_h: int, enlarge: bool = True) -> Image.Image:
@@ -356,8 +399,6 @@ def _contain(img: Image.Image, max_w: int, max_h: int, enlarge: bool = True) -> 
     return img if size == img.size else img.resize(size, Image.LANCZOS)
 
 
-def _fit(img: Image.Image, max_w: int, max_h: int) -> Image.Image:
-    return _contain(img, max_w, max_h, enlarge=False)
 
 
 def _rotate(img: Image.Image, angle: float) -> Image.Image:
@@ -365,8 +406,6 @@ def _rotate(img: Image.Image, angle: float) -> Image.Image:
     return img.rotate(-angle, Image.BICUBIC, expand=True) if angle else img
 
 
-def _lines(p: Params) -> list[str]:
-    return [ln.strip() for ln in p.text.split("\n")] if p.text else []
 
 
 def _text_masks(lines: list[str], max_w: float, max_h: float | None, bold: bool, outline: bool):
@@ -434,7 +473,8 @@ def _caption_rgba(text: str, max_w: float, max_h: float, p: Params) -> Image.Ima
 def _logo_rgba(source: Image.Image, max_w: int, max_h: int, p: Params) -> Image.Image:
     """Scale and apply opacity to the provided logo image."""
     img = _contain(source.convert("RGBA"), max_w, max_h)
-    return _with_opacity(img, p.opacity)
+    img.putalpha(img.getchannel("A").point(lambda v: _js_round(v * p.opacity)))
+    return img
 
 
 # placement (same formulas as watermark.ts)
@@ -488,7 +528,7 @@ def _place(canvas: Image.Image, mark: Image.Image, p: Params, preset: str | None
         for x, y in _tile_xy(W, H, mark.width, mark.height, p):
             _stamp(canvas, mark, x, y)
         return None
-    mark = _fit(mark, W, H)
+    mark = _contain(mark, W, H, enlarge=False)
     return _stamp(canvas, mark, *_single_xy(W, H, mark.width, mark.height, p, preset))
 
 
@@ -510,8 +550,6 @@ class _Ctx:
     lines: list[str]
 
 
-def _line_width(p: Params, size: tuple[int, int], factor: float = 1.0) -> int:
-    return max(1, _js_round(PROOF["line"] * factor * p.scale * min(size)))
 
 
 def _strokes_rgba(size: tuple[int, int], p: Params, polylines: list, width: int, gaps) -> Image.Image:
@@ -565,7 +603,7 @@ def _pattern_lattice(size, p: Params, ctx: _Ctx) -> Image.Image:
         for i in range(-k, k + 1):
             o = centre + i * d * normal
             lines.append([tuple(o - reach * u), tuple(o + reach * u)])
-    out = _strokes_rgba(size, p, lines, _line_width(p, size, PROOF["lattice_line"]), ctx.gaps)
+    out = _strokes_rgba(size, p, lines, max(1, _js_round(PROOF["line"] * PROOF["lattice_line"] * p.scale * min(size))), ctx.gaps)
 
     if ctx.lines and ctx.lines[0]:
         mark = _text_rgba(ctx.lines[:1], 0.6 * d, 0.16 * d, p)
@@ -641,7 +679,7 @@ def _pattern_waves(size, p: Params, ctx: _Ctx) -> Image.Image:
         tilt = rng.uniform(-0.06, 0.06)
         ys = (i + 0.5) * gap + amp * np.sin(2 * math.pi * xs / wavelength + phase) + tilt * (xs - W / 2)
         lines.append(np.column_stack([xs, ys]))
-    return _strokes_rgba(size, p, lines, _line_width(p, size, PROOF["wave_line"]), ctx.gaps)
+    return _strokes_rgba(size, p, lines, max(1, _js_round(PROOF["line"] * PROOF["wave_line"] * p.scale * min(size))), ctx.gaps)
 
 
 def _pattern_frame(size, p: Params, ctx: _Ctx) -> Image.Image:
@@ -684,90 +722,167 @@ _PATTERNS: dict[str, Callable[[tuple[int, int], Params, _Ctx], Image.Image]] = {
 
 # ---------- holes ----------
 
-def hole_mask(alpha: np.ndarray, amount: float, seed: int | None = None, size: float = 1.0) -> np.ndarray:
-    """Little holes inside the strokes of `alpha` (uint8), as a float mask in [0, 1]."""
-    alpha = np.asarray(alpha, np.uint8)
-    holes = np.zeros(alpha.shape, np.uint8)
-    if amount <= 0 or not alpha.any():
+def hole_mask(alpha: np.ndarray, p: Params) -> np.ndarray:
+    """Create antialiased hole locations inside an alpha/stroke mask.
+
+    Args:
+        alpha: 2-D uint8 watermark alpha mask.
+        p.holes controls hole frequency; p.hole_size controls hole diameter;
+        p.seed makes placement reproducible.
+
+    Returns:
+        Float32 mask in [0, 1], where 1 means fully transparent at that pixel.
+    """
+    alpha = np.asarray(alpha)
+    if alpha.ndim != 2:
+        raise ValueError("alpha must be a 2-D grayscale mask")
+    if alpha.dtype != np.uint8:
+        alpha = np.clip(alpha, 0, 255).astype(np.uint8)
+
+    frequency = p.holes
+    hole_size = p.hole_size
+    holes = np.zeros(alpha.shape, dtype=np.uint8)
+
+    if frequency <= 0.0 or hole_size <= 0.0 or not np.any(alpha):
         return holes.astype(np.float32)
-    
-    stroke = (alpha >= max(1, int(alpha.max()) // 2)).astype(np.uint8)
-    dist = cv2.distanceTransform(stroke, cv2.DIST_L2, 3)
-    ridge = (dist > 0.5) & (dist >= cv2.dilate(dist, np.ones((3, 3), np.uint8)))
-    half = float(np.median(dist[ridge])) if ridge.any() else 1.0
-    cap = max(0.8, half * size)
 
-    core = (dist > 2.0 * max(half, 1.0)).astype(np.uint8)
-    if core.any():
-        grow = 2 * math.ceil(2.0 * max(half, 1.0)) + 3
-        stroke &= 1 - cv2.dilate(core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (grow, grow)))
-        if not stroke.any():
-            return holes.astype(np.float32)
-
-    reach = 2 * math.ceil(cap) + 1
-    local = np.minimum(cv2.dilate(dist, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (reach, reach))), cap)
-    inside = np.flatnonzero(stroke.ravel())
-    weights = 1.0 / np.maximum(local.flat[inside], 0.8) ** 2
-    weights /= weights.sum()
-    rng = np.random.default_rng(seed)
-    target = amount * len(inside)
-
-    def draw_candidates(n: int):
-        picks = rng.choice(inside, size=n, p=weights)
-        radii = rng.uniform(0.35, 0.75, n) * local.flat[picks]
-        depth = dist.flat[picks]
-        # Deep inside wide areas every hole would fit; keep about as many as in a stroke.
-        ok = (depth >= radii) & (radii >= 0.5) & ((depth < cap) | (rng.random(n) < 0.45))
-        return picks[ok], radii[ok], rng.uniform(0.55, 1.0, int(ok.sum()))
-
-    pilot = draw_candidates(4096)
-    mean_area = float(np.mean(math.pi * pilot[1] ** 2 * pilot[2])) * len(pilot[0]) / 4096 if len(pilot[0]) else 0
-    if mean_area <= 0:
+    # Work on the solid part of the antialiased watermark. This prevents
+    # partially transparent fringe pixels from being treated as separate
+    # tiny strokes.
+    threshold = max(1, int(round(float(alpha.max()) * 0.5)))
+    stroke = (alpha >= threshold).astype(np.uint8)
+    if not np.any(stroke):
         return holes.astype(np.float32)
-    picks, radii, squash = draw_candidates(int(min(1_000_000, 1.5 * target / mean_area + 64)))
-    count = int(np.searchsorted(np.cumsum(math.pi * radii ** 2 * squash), target)) + 1
-    angles = rng.uniform(0, 180, len(picks))
-    jitter = rng.uniform(-0.5, 0.5, (len(picks), 2))
-    W = alpha.shape[1]
-    for idx, r, sq, ang, (jx, jy) in zip(picks[:count], radii[:count], squash, angles, jitter):
-        y, x = divmod(int(idx), W)
-        cv2.ellipse(holes, (_js_round((x + jx) * 4), _js_round((y + jy) * 4)),
-                    (max(1, _js_round(r * 4)), max(1, _js_round(r * sq * 4))),
-                    float(ang), 0, 360, 255, -1, cv2.LINE_AA, 2)  # shift=2: 1/4 px
-    return holes.astype(np.float32) / 255
+
+    # Distance transform gives the local radius from the stroke centreline
+    # to its boundary. Its local maxima approximate the stroke skeleton.
+    dist = cv2.distanceTransform(stroke, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    local_max = cv2.dilate(dist, np.ones((3, 3), dtype=np.uint8))
+    ridge = (stroke > 0) & (dist > 0) & (dist >= local_max - 1e-6)
+    points = np.argwhere(ridge)
+    if points.size == 0:
+        points = np.argwhere(stroke > 0)
+
+    # Estimate typical stroke half-width from centreline points.
+    point_depths = dist[points[:, 0], points[:, 1]]
+    positive_depths = point_depths[point_depths > 0]
+    if positive_depths.size == 0:
+        return holes.astype(np.float32)
+    median_half_width = float(np.median(positive_depths))
+
+    # Build a reproducible, spatially-spaced set of possible hole centres.
+    # This capacity is deliberately independent of hole_size. At maximum
+    # frequency, centres are about two FULL stroke widths apart.
+    min_spacing = max(2.0, 4.0 * median_half_width)
+    cell_size = min_spacing
+    min_spacing_sq = min_spacing * min_spacing
+    # Build the maximum-capacity centre set independently of `seed`, so
+    # changing the seed changes placement but not the number of holes.
+    packing_rng = np.random.default_rng(0)
+    order = packing_rng.permutation(len(points))
+
+    buckets: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    available: list[tuple[int, int, float]] = []
+
+    for point_index in order:
+        y, x = (int(v) for v in points[point_index])
+        gx = int(x // cell_size)
+        gy = int(y // cell_size)
+        separated = True
+
+        # Check adjacent spatial buckets for an already accepted centre.
+        for by in range(gy - 1, gy + 2):
+            for bx in range(gx - 1, gx + 2):
+                for old_x, old_y in buckets.get((bx, by), ()):
+                    if (x - old_x) ** 2 + (y - old_y) ** 2 < min_spacing_sq:
+                        separated = False
+                        break
+                if not separated:
+                    break
+            if not separated:
+                break
+
+        if separated:
+            depth = float(dist[y, x])
+            available.append((x, y, depth))
+            buckets.setdefault((gx, gy), []).append((x, y))
+
+    max_count = len(available)
+    if max_count == 0:
+        return holes.astype(np.float32)
+
+    # Frequency changes only the number of centres. It does NOT participate
+    # in the radius calculation below.
+    count = int(round(frequency * max_count))
+    if frequency > 0.0:
+        count = max(1, count)
+
+    # The user seed selects positions from the fixed capacity list. For a
+    # given seed, raising frequency adds more positions without changing the
+    # already selected ones; changing hole_size never changes this selection.
+    placement_rng = np.random.default_rng(None if p.seed is None else p.seed + 1)
+    selected_order = placement_rng.permutation(max_count)
+    chosen = [available[int(i)] for i in selected_order[:count]]
+
+    # Draw at quarter-pixel precision for smooth, small holes without
+    # allocating a 4x/8x copy of the whole image.
+    supersample_shift = 2  # 2**2 = 4 subpixels per source pixel
+    scale = 1 << supersample_shift
+
+    for x, y, local_half_width in chosen:
+        # hole_size=1 -> diameter ~= 2*local_half_width (stroke width)
+        # hole_size=0.5 -> half that diameter, etc.
+        radius = local_half_width * hole_size
+        radius_fixed = max(1, _js_round(radius * scale))
+        center_fixed = (x * scale + scale // 2, y * scale + scale // 2)
+        cv2.circle(
+            holes,
+            center_fixed,
+            radius_fixed,
+            255,
+            thickness=-1,
+            lineType=cv2.LINE_AA,
+            shift=supersample_shift,
+        )
+
+    return holes.astype(np.float32) / 255.0
 
 
-def punch_holes(overlay: Image.Image, amount: float, seed: int | None = None, size: float = 1.0) -> Image.Image:
-    """Punch little holes into a watermark overlay (RGBA) or mask (L); same mode back."""
-    if amount <= 0:
+def punch_holes(overlay: Image.Image, p: Params) -> Image.Image:
+    """Punch Params-configured holes in an RGBA watermark overlay or an L mask."""
+    if p.holes <= 0.0 or p.hole_size <= 0.0:
         return overlay
-    rgba = overlay.mode == "RGBA"
-    alpha = np.asarray(overlay.getchannel("A") if rgba else overlay.convert("L"))
-    holes = hole_mask(alpha, amount, seed, size)
-    new_alpha = Image.fromarray(np.round(alpha * (1 - holes)).astype(np.uint8))
-    if not rgba:
+
+    is_rgba = overlay.mode == "RGBA"
+    alpha = np.asarray(
+        overlay.getchannel("A") if is_rgba else overlay.convert("L"),
+        dtype=np.uint8,
+    )
+    holes = hole_mask(alpha, p)
+    new_alpha = Image.fromarray(
+        np.round(alpha.astype(np.float32) * (1.0 - holes)).clip(0, 255).astype(np.uint8),
+        mode="L",
+    )
+
+    if not is_rgba:
         return new_alpha
+
     out = overlay.copy()
     out.putalpha(new_alpha)
     return out
 
 
-# methods
+# renderer
 
-def _mark(canvas: Image.Image, p: Params) -> None:
-    """applyWatermark() from watermark.ts: one text or logo mark, single or tiled."""
+def _render(canvas: Image.Image, p: Params) -> None:
+    """The layered watermark: pattern underneath, block/banner/caption on top.
+
+    The `block` layer is the single or tiled text/logo mark and honours
+    `position`, `customPosition`, `mode`, `spacing` and `stagger`.
+    """
     W, H = canvas.size
-    width = max(16, _js_round(W * p.scale))
-    max_h = width if p.mode == "tile" else _js_round(H * 0.9)
-    mark = (_logo_rgba(p.logo, width, max_h, p) if p.logo is not None
-            else _text_rgba(_lines(p), width, max_h, p))
-    _place(canvas, _rotate(mark, p.angle), p)
-
-
-def _proof(canvas: Image.Image, p: Params) -> None:
-    """The layered watermark: pattern underneath, text layers on top."""
-    W, H = canvas.size
-    m, want, lines = p.margin, set(p.layers), _lines(p)
+    m, want = p.margin, set(p.layers)
+    lines = [ln.strip() for ln in p.text.split("\n")] if p.text else []
     pad = _js_round(PROOF["gap_pad"] * min(W, H))
     usable = max(16, int(W - 2 * m))
     width = lambda key: max(16, min(usable, _js_round(PROOF[key] * p.scale * W)))
@@ -781,20 +896,20 @@ def _proof(canvas: Image.Image, p: Params) -> None:
         main = (_logo_rgba(p.logo, width("block"), max_h, p) if p.logo is not None
                 else _text_rgba(lines, width("block"), max_h, p))
         main = _rotate(main, p.angle)
-        box = _place(top, main, p, preset="center")
+        box = _place(top, main, p)
         if box:
             gaps.append(box)
-        fitted = _fit(main, W, H)
+        fitted = _contain(main, W, H, enlarge=False)
         block = box or ((W - fitted.width) // 2, (H - fitted.height) // 2,
                         (W + fitted.width) // 2, (H + fitted.height) // 2)
 
     if "banner" in want and lines:
-        banner = _fit(_text_rgba(lines[:1], width("banner"), _js_round(H * 0.12), p), W, H)
+        banner = _contain(_text_rgba(lines[:1], width("banner"), _js_round(H * 0.12), p), W, H, enlarge=False)
         gaps.append(centred(banner, m + PROOF["banner_top"] * H))
 
     if "caption" in want and lines:
-        caption = _fit(_caption_rgba(" - ".join(ln for ln in lines if ln), width("caption"),
-                                     _js_round(H * 0.08), p), W, H)
+        caption = _contain(_caption_rgba(" - ".join(ln for ln in lines if ln), width("caption"),
+                                     _js_round(H * 0.08), p), W, H, enlarge=False)
         box = centred(caption, H - m - caption.height)
         gaps.append(box)
 
@@ -806,77 +921,80 @@ def _proof(canvas: Image.Image, p: Params) -> None:
     canvas.alpha_composite(top)
 
 
-METHODS: dict[str, Callable[[Image.Image, Params], None]] = {"proof": _proof, "mark": _mark}
-
-
 # ---------- public API ----------
 
-def render_overlay(size: tuple[int, int], params: Mapping[str, Any] | Params | None = None,
-                   method: str = "proof") -> Image.Image:
+def render_overlay(size: tuple[int, int], params: Mapping[str, Any] | Params | None = None) -> Image.Image:
     """The watermark alone, as a transparent RGBA image of the given size."""
-    if method not in METHODS:
-        raise ValueError(f"method must be one of: {', '.join(METHODS)}")
     p = normalize_params(params)
     canvas = _blank(size)
-    METHODS[method](canvas, p)
+    _render(canvas, p)
     if p.holes > 0:
-        canvas = punch_holes(canvas, p.holes, None if p.seed is None else p.seed + 1)
+        canvas = punch_holes(canvas, p)
     return canvas
 
 
-def watermark_image(image: Image.Image, params: Mapping[str, Any] | Params | None = None,
-                    method: str = "proof") -> tuple[Image.Image, Image.Image]:
+def watermark_image(image: Image.Image, params: Mapping[str, Any] | Params | None = None) -> tuple[Image.Image, Image.Image]:
     """Watermark a PIL image. Returns (result, mask); the mask is the watermark's alpha ("L")."""
     p = normalize_params(params)
     base = ImageOps.exif_transpose(image)
-    overlay = render_overlay(base.size, p, method)
+    overlay = render_overlay(base.size, p)
     keep_alpha = base.mode in ("RGBA", "LA", "PA") or "transparency" in base.info
     out = Image.alpha_composite(base.convert("RGBA"), overlay)
     return (out if keep_alpha else out.convert("RGB")), overlay.getchannel("A")
 
 
 def apply_watermark(source: bytes | str | os.PathLike | Image.Image,
-                    params: Mapping[str, Any] | Params | None = None,
-                    method: str = "proof") -> dict[str, Any]:
+                    params: Mapping[str, Any] | Params | None = None) -> dict[str, Any]:
     """Python twin of applyWatermark(): returns WatermarkResult fields plus the mask."""
     p = normalize_params(params)
     img = source if isinstance(source, Image.Image) else Image.open(
         io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source)
     src_format = (img.format or "").lower()
-    out, mask = watermark_image(img, p, method)
+    out, mask = watermark_image(img, p)
     fmt = p.format or (src_format if src_format in FORMATS else "jpeg")
-    return {"buffer": _encode(out, fmt, p.quality), "width": out.width, "height": out.height,
+    p = replace(p, format=fmt)
+    return {"buffer": _encode(out, p), "width": out.width, "height": out.height,
             "format": fmt, "mask": mask}
 
 
-def _encode(img: Image.Image, fmt: str, quality: int) -> bytes:
+def _encode(img: Image.Image, p: Params) -> bytes:
+    fmt = p.format or "jpeg"
     buf = io.BytesIO()
     if fmt == "jpeg":
         if img.mode != "RGB":
             img = Image.alpha_composite(Image.new("RGBA", img.size, (0, 0, 0, 255)), img.convert("RGBA"))
-        img.convert("RGB").save(buf, "JPEG", quality=quality)
+        img.convert("RGB").save(buf, "JPEG", quality=p.quality)
     elif fmt == "webp":
-        img.save(buf, "WEBP", quality=quality)
+        img.save(buf, "WEBP", quality=p.quality)
     else:
         img.save(buf, "PNG")
     return buf.getvalue()
 
-
 if __name__ == "__main__":
     import argparse
 
-    ap = argparse.ArgumentParser(description="Apply a proof- or stock-style watermark.")
-    ap.add_argument("--params", default="{}", help='WatermarkParams as JSON, e.g. \'{"pattern": "lattice"}\'')
-    ap.add_argument("--method", default="proof", choices=sorted(METHODS))
+    ap = argparse.ArgumentParser(description="Apply a layered proof- or stock-style watermark.")
+    ap.add_argument("--params", default="{}",
+                    help='WatermarkParams as inline JSON (e.g. \'{"pattern": "lattice"}\') or the path of a .json file')
     ap.add_argument("--mask", help="also save the watermark mask as PNG")
     ap.add_argument("--logo", help="Path to a logo image")
     ap.add_argument("input")
     ap.add_argument("output")
-    
+
     args = ap.parse_args()
-    if args.logo:
-        params["logo"] = open(args.logo, "rb").read()
-    result = apply_watermark(args.input, json.loads(args.params), args.method)
+    try:
+        if os.path.isfile(args.params):
+            params = load_params(args.params)
+        else:
+            params = json.loads(args.params)
+            if not isinstance(params, dict):
+                raise ValueError("--params must be a JSON object")
+        if args.logo:
+            with open(args.logo, "rb") as logo_file:
+                params["logo"] = logo_file.read()
+        result = apply_watermark(args.input, params)
+    except (ValueError, OSError) as e:
+        ap.error(str(e))
     with open(args.output, "wb") as fh:
         fh.write(result["buffer"])
     if args.mask:

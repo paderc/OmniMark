@@ -26,6 +26,7 @@
     <Compile Include="ColorUtils.py" />
     <Compile Include="Measurers.py" />
     <Compile Include="ProofWatermarks.py" />
+    <Compile Include="Testing.py" />
     <Compile Include="TextUtils.py" />
     <Compile Include="Watermarking.py" />
     <Compile Include="Main.py" />

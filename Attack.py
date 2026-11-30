@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
+import math
 import time
 
 import cv2
@@ -23,27 +25,57 @@ if device.type == "cuda":
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
+# Generative model (instruction-based editing). FLUX.2 [klein] 4B: Apache-2.0,
+# 4-step distilled, ~13 GB VRAM with CPU offload. Needs a recent diffusers
+# (`pip install -U diffusers transformers accelerate`).
+GEN_MODEL_ID = "black-forest-labs/FLUX.2-klein-4B"
+GEN_PROMPT = "Remove all watermarks. Restore the original ,white, e-commerce background."
+GEN_STEPS = 2
+GEN_MAX_MEGAPIXELS = 0.5
+GEN_SEED = 0
+GEN_ALLOW_CPU = False  # a 4B model on CPU takes minutes per image and 20+ GB RAM
+
+# Where the LaMa attacks get their mask from:
+#   "auto"       - generative change mask when the model is usable on CUDA, else classic
+#   "generative" - always the generative change mask (errors if unavailable)
+#   "classic"    - ColorUtils stroke detector (_detect_watermark_mask)
+MASK_SOURCE = "auto"
+
 
 # ==============================================================================
-# PER-IMAGE MASK CACHE
+# PER-IMAGE CACHE (detection mask, generative edit, LaMa fill)
 # ==============================================================================
 
-def _image_cache(rgb: np.ndarray, ctx):
+def _image_cache(rgb: np.ndarray, ctx) -> dict:
     if not isinstance(ctx, dict):
         return {}
-    key = hashlib.md5(rgb.tobytes()).hexdigest()
+    key = f"{rgb.shape}:{hashlib.md5(rgb.tobytes()).hexdigest()}"
     if ctx.get("_wm_key") != key:
-        ctx.pop("_wm_mask", None)
+        for stale in ("_wm_det", "_wm_lama", "_wm_gen", "_wm_mask"):
+            ctx.pop(stale, None)
         ctx["_wm_key"] = key
     return ctx
 
 
-def _get_mask(rgb: np.ndarray, ctx) -> np.ndarray:
-    cache = _image_cache(rgb, ctx)
-    if "_wm_mask" not in cache:
-        mask, _ = _detect_watermark_mask(rgb)
-        cache["_wm_mask"] = mask
-    return cache["_wm_mask"]
+def _get_detection(rgb: np.ndarray, ctx, cache: dict | None = None):
+    """(padded_mask_u8, stroke_width, stroke_mask_u8), computed once per image."""
+    cache = _image_cache(rgb, ctx) if cache is None else cache
+    if "_wm_det" not in cache:
+        det = None
+        if MASK_SOURCE == "generative" or (MASK_SOURCE == "auto" and _generative_usable()):
+            try:
+                det = _generative_detection(rgb, cache)
+                if MASK_SOURCE == "auto" and not np.any(det[0]):
+                    print("[mask] editor changed nothing; using classic detector")
+                    det = None
+            except Exception as e:
+                if MASK_SOURCE == "generative":
+                    raise
+                print(f"[mask] generative mask failed ({e}); using classic detector")
+        if det is None:
+            det = _detect_watermark_mask(rgb, return_strokes=True)
+        cache["_wm_det"] = det
+    return cache["_wm_det"]
 
 
 # ==============================================================================
@@ -52,7 +84,7 @@ def _get_mask(rgb: np.ndarray, ctx) -> np.ndarray:
 
 def _rgb_u8(image) -> np.ndarray:
     if isinstance(image, Image.Image):
-        image = ColorUtils._to_rgb(image)
+        image = image.convert("RGB")
     arr = np.asarray(image)
     if arr.ndim == 2:
         arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB)
@@ -86,17 +118,19 @@ def _feather(mask_u8: np.ndarray, sigma: float = 0.8) -> np.ndarray:
 
 def _detect_watermark_mask(rgb_u8: np.ndarray, kernel_fracs=(0.035, 0.05, 0.075),
                            max_cover: float = 0.35, min_cc_frac: float = 2e-5,
-                           padding_scale: float = 1.1):
+                           padding_scale: float = 1.1, return_strokes: bool = False):
+    # return_strokes=True additionally returns the closed stroke mask before
+    # padding (used by the AI attacks); the default return value is unchanged.
     rgb = _rgb_u8(rgb_u8)
     h, w = rgb.shape[:2]
     empty = np.zeros((h, w), dtype=np.uint8)
     if min(h, w) < 5:
-        return empty, 1.0
+        return (empty, 1.0, empty) if return_strokes else (empty, 1.0)
 
     def _collect(image: np.ndarray):
         masks, widths = [], []
         for frac in kernel_fracs:
-            found, width_px = ColorUtils._detect_strokes(
+            found, width_px = ColorUtils.detect_white_strokes(
                 image, kernel_frac=float(frac), max_cover=float(max_cover),
                 min_cc_frac=float(min_cc_frac))
             if found is None:
@@ -105,7 +139,7 @@ def _detect_watermark_mask(rgb_u8: np.ndarray, kernel_fracs=(0.035, 0.05, 0.075)
             if found.ndim == 3:
                 found = cv2.cvtColor(found, cv2.COLOR_RGB2GRAY)
             if found.shape != (h, w):
-                raise ValueError("ColorUtils._detect_strokes returned a mask with the wrong shape.")
+                raise ValueError("ColorUtils.detect_white_strokes returned a mask with the wrong shape.")
             masks.append((found > 0).astype(np.uint8))
             widths.append(float(width_px) if width_px is not None else 1.0)
         stack = np.stack(masks, axis=0)
@@ -130,7 +164,8 @@ def _detect_watermark_mask(rgb_u8: np.ndarray, kernel_fracs=(0.035, 0.05, 0.075)
     mask = combined.astype(np.uint8) * 255
     good_widths = [x for x in widths if np.isfinite(x) and x > 0]
     if not np.any(mask):
-        return mask, max(1.0, float(np.median(good_widths or [1.0])))
+        width = max(1.0, float(np.median(good_widths or [1.0])))
+        return (mask, width, mask) if return_strokes else (mask, width)
 
     stroke_width = max(1.0, float(np.median(good_widths or [2.0])))
     close_size = min(_odd_kernel(stroke_width * 1.1, min(h, w)), 7)
@@ -139,14 +174,14 @@ def _detect_watermark_mask(rgb_u8: np.ndarray, kernel_fracs=(0.035, 0.05, 0.075)
         close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_size, close_size))
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
 
-    pad = int(np.clip(round(stroke_width * padding_scale), 1, 8)) 
+    pad = int(np.clip(round(stroke_width * padding_scale), 1, 8))
     dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
     expanded = cv2.dilate(mask, dilate_kernel, iterations=1)
 
     if expanded.mean() / 255.0 > min(0.50, max_cover * 2.0):
         expanded = mask
 
-    return expanded, stroke_width
+    return (expanded, stroke_width, mask) if return_strokes else (expanded, stroke_width)
 
 
 def _inpaint_feathered(rgb_u8: np.ndarray, mask_u8: np.ndarray,
@@ -242,158 +277,554 @@ def attack_unblend_hybrid(wm_image, inpaint_radius: float | None = None,
     return Image.fromarray(np.clip(np.rint(recovered), 0, 255).astype(np.uint8), mode="RGB")
 
 
-def _lama_crop_inpaint(lama, rgb: np.ndarray, mask: np.ndarray,
-                       work_res: int = 2048, margin: int = 64,
-                       feather: float = 2.0) -> np.ndarray:
-    h, w = rgb.shape[:2]
-    ys, xs = np.where(mask > 0)
-    if len(ys) == 0: return rgb
-    
-    y0, y1 = int(ys.min()), int(ys.max()) + 1
-    x0, x1 = int(xs.min()), int(xs.max()) + 1
-
-    if (x1 - x0) > 0.6 * w or (y1 - y0) > 0.6 * h:
-        top, left, bot, right = 0, 0, h, w
-    else:
-        top, left = max(0, y0 - margin), max(0, x0 - margin)
-        bot, right = min(h, y1 + margin), min(w, x1 + margin)
-
-    crop  = rgb[top:bot, left:right]
-    cmask = mask[top:bot, left:right]
-    ch, cw = crop.shape[:2]
-
-    scale = min(1.0, work_res / max(ch, cw))
-    nw = max(8, int(round(cw * scale / 8)) * 8)
-    nh = max(8, int(round(ch * scale / 8)) * 8)
-
-    img_in = Image.fromarray(crop)
-    msk_in = Image.fromarray(cmask).convert("L")
-    if (nw, nh) != (cw, ch):
-        img_in = img_in.resize((nw, nh), Image.Resampling.LANCZOS)
-        msk_in = msk_in.resize((nw, nh), Image.Resampling.NEAREST)
-
-    result = lama(img_in, msk_in).convert("RGB")
-    if result.size != (cw, ch):
-        result = result.resize((cw, ch), Image.Resampling.LANCZOS)
-
-    blend = cv2.dilate(cmask, np.ones((7, 7), np.uint8))
-    alpha = _feather(blend, feather)[..., None]
-    blended = alpha * np.asarray(result, np.float32) + (1.0 - alpha) * crop.astype(np.float32)
-
-    out = rgb.copy()
-    out[top:bot, left:right] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
-    return out
-
-
 # ==============================================================================
-# AI ATTACKS (SimpleLama)
+# AI ATTACKS (LaMa)
 # ==============================================================================
+#
+# Why LaMa stays: for a known mask of thin, text-like strokes, Big-LaMa is still
+# the best quality-per-FLOP inpainter (one feed-forward pass, Fourier
+# convolutions with an image-wide receptive field, trained on thin and thick
+# masks). Diffusion inpainters cost 10-100x more and rewrite content; dedicated
+# blind removers (SLBR, SplitNet, WDNet, DENet) need their own repos/weights and
+# generalise poorly outside their synthetic training watermarks. Recent
+# watermark-removal work builds on a LaMa backbone and adds the one thing
+# inpainting ignores: the background still visible under a translucent mark.
+# "AI (LaMa + Unblend)" does that without training (see _unblend_on_background).
+#
+# What was wrong with the previous LaMa variants:
+#   * Guided:   LaMa zeroes every masked pixel before the network sees it
+#               (input = image * (1 - mask)), so the Telea pre-fill was discarded.
+#               It produced the same result as the plain attack at extra cost.
+#   * Residual: re-ran the stroke detector on the cleaned image, where it picks up
+#               natural edges and texture, then inpainted those too.
+#   * Crop:     resampled every crop to a multiple of 8 (softening it) and
+#               downscaled anything over 2048 px, blurring thin-stroke fills.
 
 _lama_model = None
+
 
 def _ensure_lama():
     global _lama_model
     if _lama_model is None:
-        print("[SimpleLama] Loading model...")
+        print("[LaMa] Loading model...")
         _lama_model = SimpleLama(device=device)
+        if device.type == "cuda":
+            _lama_model.model.to(device)
     return _lama_model
 
 
-def attack_ai_simple_lama(wm_image, ctx=None, *, work_res: int = 2048):
-    """Standard LaMa attack."""
-    if not isinstance(wm_image, Image.Image):
-        wm_image = Image.fromarray(wm_image)
+def _lama_forward(lama, rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """One LaMa pass at native resolution.
 
-    rgb = _rgb_u8(wm_image)
-    mask = _get_mask(rgb, ctx)
-    
-    if not np.any(mask):
-        return wm_image
+    Mirror-pads to a multiple of 8 instead of resampling, crops the prediction
+    back, and keeps every pixel outside the hole bit-exact.
+    """
+    h, w = rgb.shape[:2]
+    ph, pw = (-h) % 8, (-w) % 8
+    img_p = cv2.copyMakeBorder(rgb, 0, ph, 0, pw, cv2.BORDER_REFLECT)
+    msk_p = cv2.copyMakeBorder(mask, 0, ph, 0, pw, cv2.BORDER_REFLECT)
+    with torch.inference_mode():
+        pred = lama(Image.fromarray(img_p), Image.fromarray(msk_p))
+    pred = np.asarray(pred.convert("RGB"))
+    if pred.shape[0] < h or pred.shape[1] < w:  # defensive: unexpected output size
+        pred = cv2.resize(pred, (w + pw, h + ph), interpolation=cv2.INTER_CUBIC)
+    pred = pred[:h, :w]
+    hole = mask > 0
+    out = rgb.copy()
+    out[hole] = pred[hole]
+    return out
 
+
+def _spans(lo: int, hi: int, limit: int, tile: int, context: int, overlap: int):
+    """Split [lo, hi) into (core0, core1, win0, win1) tuples along one axis.
+
+    Cores partition [lo, hi); each window is its core plus surrounding context,
+    clipped to the image and never longer than `tile`.
+    """
+    span = hi - lo
+    if span + 2 * context <= tile:
+        return [(lo, hi, max(0, lo - context), min(limit, hi + context))]
+    step = max(8, tile - 2 * overlap)
+    n = int(np.ceil(span / step))
+    edges = np.linspace(lo, hi, n + 1).round().astype(int)
+    return [(int(a), int(b), max(0, int(a) - overlap), min(limit, int(b) + overlap))
+            for a, b in zip(edges[:-1], edges[1:])]
+
+
+def _lama_inpaint(lama, rgb: np.ndarray, mask: np.ndarray, *, tile: int = 1024,
+                  overlap: int = 128, min_context: int = 96) -> np.ndarray:
+    """Native-resolution LaMa over arbitrary mask layouts.
+
+    Nearby strokes are grouped (one word / one logo per group) and each group is
+    inpainted inside a window with context around it. Groups bigger than a tile
+    are processed tile by tile; each tile commits only its core, and later tiles
+    see the committed pixels as known context, so there are no blend seams or
+    double exposure in the overlaps.
+    """
+    out = rgb.copy()
+    todo = mask > 0
+    if not todo.any():
+        return out
+    h, w = todo.shape
+    tile = max(256, int(tile) // 8 * 8)
+    overlap = int(np.clip(overlap, 16, tile // 4))
+
+    def plan(x, y, bw, bh):
+        context = max(min_context, min(bw, bh) // 2)
+        rows = _spans(y, y + bh, h, tile, context, overlap)
+        cols = _spans(x, x + bw, w, tile, context, overlap)
+        area = sum((r[3] - r[2]) * (c[3] - c[2]) for r in rows for c in cols)
+        return rows, cols, area
+
+    link = 150
+    linked = cv2.dilate(todo.astype(np.uint8),
+                        cv2.getStructuringElement(cv2.MORPH_RECT, (link, link)))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(linked, connectivity=8)
+    groups = [(k, *plan(*(int(v) for v in stats[k, :4]))) for k in range(1, n)]
+
+    # Dense layouts (e.g. a watermark tiled over the whole image) make the
+    # per-group windows overlap heavily; plain tiling of the union is cheaper.
+    ys, xs = np.nonzero(todo)
+    union = plan(int(xs.min()), int(ys.min()), int(xs.max() - xs.min() + 1),
+                 int(ys.max() - ys.min() + 1))
+    if len(groups) > 1 and union[2] < sum(g[3] for g in groups):
+        groups = [(0, *union)]
+
+    for k, rows, cols, _ in groups:
+        for cy0, cy1, wy0, wy1 in rows:
+            for cx0, cx1, wx0, wx1 in cols:
+                core = (slice(cy0, cy1), slice(cx0, cx1))
+                commit = todo[core] if k == 0 else todo[core] & (labels[core] == k)
+                if not commit.any():
+                    continue
+                win = (slice(wy0, wy1), slice(wx0, wx1))
+                filled = _lama_forward(lama, out[win], todo[win].astype(np.uint8) * 255)
+                oy, ox = cy0 - wy0, cx0 - wx0
+                f_core = filled[oy:oy + (cy1 - cy0), ox:ox + (cx1 - cx0)]
+                out[core][commit] = f_core[commit]
+                todo[core][commit] = False
+    return out
+
+
+def _lama_fill(rgb: np.ndarray, mask: np.ndarray, *, tile: int,
+               max_side: int | None) -> np.ndarray:
+    """LaMa fill with optional global downscale and CUDA OOM back-off."""
     lama = _ensure_lama()
-    try:
-        with torch.inference_mode():
-            out = _lama_crop_inpaint(lama, rgb, mask, work_res=work_res, margin=32)
-        return Image.fromarray(out, mode="RGB")
-    except Exception as e:
-        print(f"[SimpleLama] Error: {e}")
-        return wm_image
+    h, w = rgb.shape[:2]
+    while True:
+        try:
+            if max_side and max(h, w) > max_side:
+                s = max_side / max(h, w)
+                sw, sh = max(8, round(w * s)), max(8, round(h * s))
+                small = cv2.resize(rgb, (sw, sh), interpolation=cv2.INTER_AREA)
+                smask = (cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_AREA) > 0)
+                sfill = _lama_inpaint(lama, small, smask.astype(np.uint8) * 255, tile=tile)
+                up = cv2.resize(sfill, (w, h), interpolation=cv2.INTER_CUBIC)
+                out = rgb.copy()
+                hole = mask > 0
+                out[hole] = up[hole]
+                return out
+            return _lama_inpaint(lama, rgb, mask, tile=tile)
+        except RuntimeError as e:  # torch.cuda.OutOfMemoryError subclasses RuntimeError
+            if "out of memory" not in str(e).lower() or tile <= 256:
+                raise
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            tile //= 2
+            print(f"[LaMa] CUDA OOM - retrying with tile={tile}")
 
 
-def attack_ai_lama_guided(wm_image, ctx=None, *, work_res: int = 2048):
+def _cached_lama_fill(rgb: np.ndarray, ctx, *, grow: int, tile: int,
+                      max_side: int | None):
+    """Returns (filled | None, mask_used, stroke_width, stroke_mask).
+
+    Shared by both AI attacks, so running both on one image costs one LaMa pass.
     """
-    LaMa Guided: Pre-inpaints the mask with Telea to blend the background,
-    then passes it to LaMa to reconstruct realistic textures. Prevents
-    LaMa from hallucinating solid black blobs on top of complex objects.
-    """
-    if not isinstance(wm_image, Image.Image):
-        wm_image = Image.fromarray(wm_image)
-
-    rgb = _rgb_u8(wm_image)
-    mask = _get_mask(rgb, ctx)
-    
+    cache = _image_cache(rgb, ctx)
+    mask, stroke_width, strokes = _get_detection(rgb, ctx, cache)
     if not np.any(mask):
-        return wm_image
-
-    lama = _ensure_lama()
-    try:
-        # 1. OpenCV Telea removes the solid black/white pixels
-        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        pre_bgr = cv2.inpaint(bgr, mask, 5, cv2.INPAINT_TELEA)
-        pre_rgb = cv2.cvtColor(pre_bgr, cv2.COLOR_BGR2RGB)
-        
-        # 2. LaMa sharpens the blurry Telea fill
-        with torch.inference_mode():
-            out = _lama_crop_inpaint(lama, pre_rgb, mask, work_res=work_res, margin=32)
-        return Image.fromarray(out, mode="RGB")
-    except Exception as e:
-        print(f"[LaMa Guided] Error: {e}")
-        return wm_image
+        return None, mask, stroke_width, strokes
+    if grow > 0:  # swallow leftover anti-aliasing / JPEG ringing around the strokes
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
+        mask = cv2.dilate(mask, k)
+    store = cache.setdefault("_wm_lama", {})
+    key = (int(grow), int(tile), max_side)
+    if key not in store:
+        store[key] = _lama_fill(rgb, mask, tile=tile, max_side=max_side)
+    return store[key], mask, stroke_width, strokes
 
 
-def attack_ai_lama_residual(wm_image, ctx=None, *, work_res: int = 2048):
+_LUMA = np.array([0.299, 0.587, 0.114], np.float32)
+
+
+def _smoothstep(x: float, lo: float, hi: float) -> float:
+    t = float(np.clip((x - lo) / max(hi - lo, 1e-6), 0.0, 1.0))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _unblend_on_background(rgb: np.ndarray, background: np.ndarray, mask: np.ndarray,
+                           strokes: np.ndarray | None = None, *,
+                           opaque_lo: float = 0.60, opaque_hi: float = 0.85,
+                           fit_tol: float = 0.12, max_bias: float = 16.0) -> np.ndarray:
+    """Invert I = (1 - a) * B + a * c inside the mask, using the LaMa fill as B.
+
+    The LaMa fill is used only to estimate a handful of parameters: one opacity
+    `a` and one colour `c` for the whole watermark (true for ordinary overlaid
+    text/logos; parts that don't fit get their own colour). Inside the strokes
+    the background is then recovered from the image itself,
+    I -> (I - a*c) / (1 - a), keeping the real texture instead of a
+    hallucinated one. A second pass re-classifies uncertain pixels against a
+    background rebuilt from the confidently recovered ones. Anti-aliased edges
+    get a per-pixel opacity, untouched pixels inside the padded mask keep their
+    original value, and opaque or badly-fitting parts fall back to the LaMa fill.
     """
-    LaMa Residual: Runs LaMa, detects any leftover harsh anti-aliased pixels,
-    and runs a second targeted LaMa pass to clean them up.
-    """
-    if not isinstance(wm_image, Image.Image):
-        wm_image = Image.fromarray(wm_image)
+    hole = mask > 0
+    if not hole.any():
+        return rgb.copy()
+    ys, xs = np.nonzero(hole)
+    box = (slice(int(ys.min()), int(ys.max()) + 1), slice(int(xs.min()), int(xs.max()) + 1))
+    I = rgb[box].astype(np.float32)
+    B = background[box].astype(np.float32)
+    M = hole[box]
 
+    # Spatial prior for the stroke interior: the detector's stroke mask before
+    # padding. Pixels of the padded mask outside it keep their original value
+    # unless they turn out to be part of an anti-aliased rim (see `edge` below).
+    prior = M
+    if strokes is not None:
+        tight = (strokes[box] > 0) & M
+        if tight.sum() >= 32:
+            prior = tight
+
+    def opacity(color, bg=B):
+        """Per-pixel least-squares opacity of `color` over background `bg`."""
+        cb = color - bg
+        den = (cb * cb).sum(-1)
+        ok = den > 64.0  # need |c - B| > 8 levels for a meaningful estimate
+        a_pix = np.where(ok, ((I - bg) * cb).sum(-1) / np.maximum(den, 1e-6), 0.0)
+        return a_pix.astype(np.float32), ok
+
+    prior_f = prior.astype(np.float32)
+    prior_w = cv2.GaussianBlur(prior_f, (0, 0), 1.2) + 1e-6
+
+    def coverage(a_pix, a):
+        # Relative opacity averaged over the stroke prior only (normalized
+        # convolution), so stroke borders are not diluted by the padding band.
+        return cv2.GaussianBlur((a_pix / max(a, 1e-3)) * prior_f, (0, 0), 1.2) / prior_w
+
+    def interior(a_pix, ok, a):
+        return prior & ok & (coverage(a_pix, a) >= 0.5)
+
+    lighter = float(((I - B)[prior] @ _LUMA).mean()) >= 0.0
+    color = np.full(3, 255.0 if lighter else 0.0, np.float32)
+    a_pix, ok = opacity(color)
+    vals = a_pix[prior & ok]
+    top = float(np.percentile(vals, 90)) if vals.size >= 32 else 0.0
+    if top <= 0.02:  # no measurable overlay relative to the LaMa background
+        return background.copy()
+    a = float(np.clip(np.median(vals[vals >= 0.5 * top]), 0.02, 0.98))
+
+    # Alternate: interior pixels -> colour (mean-matched to LaMa) -> opacity (median).
+    for _ in range(4):
+        core = interior(a_pix, ok, a)
+        if core.sum() < 32:
+            break
+        color = np.clip(((I[core] - (1.0 - a) * B[core]) / a).mean(0), 0.0, 255.0)
+        a_pix, ok = opacity(color)
+        sel = core & ok
+        if sel.sum() < 32:
+            break
+        a = float(np.clip(np.median(a_pix[sel]), 0.02, 0.98))
+
+    # Per-part check. The global (a, c) is preferred: with the right parameters
+    # the inversion is exact whatever local bias the LaMa fill has. Parts that
+    # do not fit it (another colour, an opaque piece) get their own colour,
+    # mean-matched to LaMa, and are handed to LaMa if even that is implausible.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(M.astype(np.uint8), connectivity=8)
+    core = interior(a_pix, ok, a)
+    C = np.empty_like(I)
+    C[:] = color
+    valid = np.ones(n, bool)
+    refit = 0
+    for k in range(1, n):
+        x, y, bw, bh = (int(v) for v in stats[k, :4])
+        sub = (slice(y, y + bh), slice(x, x + bw))
+        part = labels[sub] == k
+        sel = part & prior[sub] & ok[sub]
+        if sel.sum() < 24:
+            continue
+        a_k = a_pix[sub][sel]
+        a_k = float(np.median(a_k[a_k >= 0.5 * float(np.percentile(a_k, 90))]))
+        if abs(a_k - a) <= fit_tol:
+            continue
+        sel = part & core[sub]
+        if sel.sum() < 24:
+            sel = part & prior[sub]
+        refit += 1
+        raw = ((I[sub][sel] - (1.0 - a) * B[sub][sel]) / a).mean(0)
+        ck = np.clip(raw, 0.0, 255.0)
+        # Out-of-range colour: LaMa would need to be off by this many levels on
+        # average for the translucent model to hold -> treat as model mismatch.
+        implied_bias = float(np.abs(raw - ck).max()) * a / (1.0 - a)
+        valid[k] = implied_bias <= max_bias
+        C[sub][part] = ck
+
+    def solve(bg):
+        a_pix, ok = opacity(C, bg)
+        s = coverage(a_pix, a)
+        core = prior & ok & (s >= 0.5)
+        near = cv2.dilate(core.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        edge = near & ok & ~core & (a_pix >= 0.3 * a)  # anti-aliased rim
+        A = np.zeros(M.shape, np.float32)
+        A[core] = a
+        rim = core & ~(cv2.erode(core.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+        A[rim] = np.clip(a_pix[rim], 0.5 * a, a)
+        A[edge] = np.clip(a_pix[edge], 0.0, a)
+        A[~M] = 0.0
+        R = np.clip((I - A[..., None] * C) / (1.0 - A[..., None]), 0.0, 255.0)
+        return R, A, core, s
+
+    R, A, core, s = solve(B)
+
+    # Bootstrap: rebuild the local background from pixels that are now certain
+    # (confident interior -> recovered value, untouched pixels -> original
+    # value) and re-classify the rest against it. Much less dependent on how
+    # good the LaMa fill is than the first pass.
+    sure = (core & (s >= 0.75)) | (~prior & (A == 0))
+    known = np.where(core[..., None], R, I) * sure[..., None]
+    num = cv2.GaussianBlur(known, (0, 0), 2.0)
+    den = cv2.GaussianBlur(sure.astype(np.float32), (0, 0), 2.0)[..., None]
+    R, A, core, s = solve((num + 0.05 * B) / (den + 0.05))
+
+    # Near-opaque marks: unblending only amplifies noise -> hand over to LaMa.
+    weight = (1.0 - _smoothstep(a, opaque_lo, opaque_hi)) * valid[labels].astype(np.float32)
+    weight[~M] = 1.0
+    blended = B + weight[..., None] * (R - B)
+
+    print(f"[LaMa+Unblend] opacity~{a:.2f} colour~{np.round(color).astype(int).tolist()} "
+          f"unblend weight {1.0 - _smoothstep(a, opaque_lo, opaque_hi):.2f}, "
+          f"parts: {n - 1}, refit {refit}, sent to LaMa {int((~valid[1:]).sum())}")
+
+    out = rgb.copy()
+    out[box] = np.where(M[..., None], np.clip(np.rint(blended), 0, 255), I).astype(np.uint8)
+    return out
+
+
+def attack_ai_simple_lama(wm_image, ctx=None, *, tile: int = 1024, grow: int = 1,
+                          max_side: int | None = 1024):
+    """LaMa inpainting of the detected mask at native resolution (tiled)."""
     rgb = _rgb_u8(wm_image)
-    mask = _get_mask(rgb, ctx)
-    
-    if not np.any(mask):
-        return wm_image
-
-    lama = _ensure_lama()
     try:
-        with torch.inference_mode():
-            # First pass
-            out1 = _lama_crop_inpaint(lama, rgb, mask, work_res=work_res, margin=32)
-            
-            # Detect residual watermark (tighter limits)
-            mask2, _ = _detect_watermark_mask(out1, max_cover=0.15, padding_scale=1.5)
-            if np.any(mask2):
-                # Second pass
-                out2 = _lama_crop_inpaint(lama, out1, mask2, work_res=work_res, margin=16)
-                return Image.fromarray(out2, mode="RGB")
-            
-            return Image.fromarray(out1, mode="RGB")
+        filled = _cached_lama_fill(rgb, ctx, grow=grow, tile=tile, max_side=max_side)[0]
     except Exception as e:
-        print(f"[LaMa Residual] Error: {e}")
-        return wm_image
+        print(f"[LaMa] Error: {e}")
+        return Image.fromarray(rgb)
+    return Image.fromarray(rgb if filled is None else filled)
+
+
+def attack_ai_lama_unblend(wm_image, ctx=None, *, tile: int = 1024, grow: int = 1,
+                           max_side: int | None = None, opaque_lo: float = 0.60,
+                           opaque_hi: float = 0.85):
+    """LaMa as a background prior + opacity/colour inversion for translucent marks.
+
+    Recovers the real content under semi-transparent watermarks; degrades to the
+    plain LaMa result for opaque ones. Reuses the LaMa fill cached in `ctx`.
+    """
+    rgb = _rgb_u8(wm_image)
+    try:
+        filled, mask, _, strokes = _cached_lama_fill(rgb, ctx, grow=grow, tile=tile,
+                                                     max_side=max_side)
+        if filled is None:
+            return Image.fromarray(rgb)
+        out = _unblend_on_background(rgb, filled, mask, strokes,
+                                     opaque_lo=opaque_lo, opaque_hi=opaque_hi)
+    except Exception as e:
+        print(f"[LaMa+Unblend] Error: {e}")
+        return Image.fromarray(rgb)
+    return Image.fromarray(out)
+
+
+# ==============================================================================
+# GENERATIVE ATTACK (instruction-based editing, FLUX.2 [klein])
+# ==============================================================================
+#
+# Blind detection is the hard part of visible-watermark removal: a mid-grey line
+# at 80 % opacity looks like a leather highlight to any local, hand-made
+# detector. An instruction-following editor understands "watermark" vs "photo"
+# and removes lines, text, labels and logos in one pass. Its output is then
+# used surgically:
+#   1. align it to the input (editors can shift by a pixel or two),
+#   2. remove its low-frequency colour drift,
+#   3. take the pixels it changed as the watermark mask,
+#   4. keep the original image everywhere else.
+# The same mask drives the LaMa attacks, so all AI attacks share one model run.
+
+_gen_pipe = None
+_gen_error: str | None = None
+
+
+def _generative_usable() -> bool:
+    return (_gen_error is None and device.type == "cuda"
+            and importlib.util.find_spec("diffusers") is not None)
+
+
+def _ensure_gen():
+    global _gen_pipe, _gen_error
+    if _gen_pipe is not None:
+        return _gen_pipe
+    try:
+        from diffusers import Flux2KleinPipeline
+        dtype = (torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported()
+                 else torch.float16 if device.type == "cuda" else torch.float32)
+        print(f"[FLUX.2 klein] Loading {GEN_MODEL_ID} ...")
+        pipe = Flux2KleinPipeline.from_pretrained(GEN_MODEL_ID, torch_dtype=dtype)
+
+        if device.type == "cuda":
+            total = torch.cuda.get_device_properties(0).total_memory
+            if total < 20e9:
+                pipe.enable_model_cpu_offload()   # needs `accelerate`; much faster than spilling
+            else:
+                pipe.to(device)
+            for name in ("enable_vae_tiling",):   # optional memory savers, skip if missing
+                fn = getattr(pipe, name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+
+        pipe.set_progress_bar_config(disable=True)
+        _gen_pipe = pipe
+        return pipe
+    except Exception as e:
+        _gen_error = str(e)
+        raise
+
+
+def _gen_size(h: int, w: int, max_mp: float, mult: int = 16) -> tuple[int, int]:
+    s = min(1.0, math.sqrt(max_mp * 1e6 / float(h * w)))
+    return (max(mult, int(round(h * s / mult)) * mult),
+            max(mult, int(round(w * s / mult)) * mult))
+
+
+def _align_to(src: np.ndarray, gen: np.ndarray) -> np.ndarray:
+    """Undo a global sub-pixel/pixel shift of the edit relative to the input."""
+    a = cv2.cvtColor(src, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    b = cv2.cvtColor(gen, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    win = cv2.createHanningWindow((a.shape[1], a.shape[0]), cv2.CV_32F)
+    (dx, dy), response = cv2.phaseCorrelate(a, b, win)
+    limit = 0.03 * min(a.shape)
+    if response < 0.05 or max(abs(dx), abs(dy)) < 0.25 or max(abs(dx), abs(dy)) > limit:
+        return gen
+    shift = np.float32([[1, 0, -dx], [0, 1, -dy]])
+    return cv2.warpAffine(gen, shift, (gen.shape[1], gen.shape[0]),
+                          flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+
+def _change_mask(src: np.ndarray, gen: np.ndarray, *, t_hi: float = 60.0,
+                 t_lo: float = 30.0) -> tuple[np.ndarray, np.ndarray]:
+    """Pixels the editor really changed + the edit with its colour drift removed."""
+    S = src.astype(np.float32)
+    G = gen.astype(np.float32)
+    H, W = S.shape[:2]
+    sigma = max(4.0, 0.04 * min(H, W))
+    # Low-frequency drift, estimated only where the edit left the image alone.
+    calm = (np.abs(S - G).max(-1) < 24.0).astype(np.float32)
+    calm = cv2.erode(calm, np.ones((5, 5), np.uint8))
+    num = cv2.GaussianBlur((S - G) * calm[..., None], (0, 0), sigma)
+    den = cv2.GaussianBlur(calm, (0, 0), sigma)[..., None]
+    G = np.clip(G + num / np.maximum(den, 1e-3) * (den > 0.02), 0.0, 255.0)
+
+    d = cv2.GaussianBlur(np.abs(S - G).max(-1), (0, 0), 0.8)
+    weak = d > t_lo
+    n, lab = cv2.connectedComponents(weak.astype(np.uint8), connectivity=8)
+    keep = np.zeros(n, bool)
+    keep[np.unique(lab[d > t_hi])] = True  # hysteresis: weak pixels attached to strong ones
+    keep[0] = False
+    return keep[lab], G
+
+
+def _generative_result(rgb: np.ndarray, cache: dict) -> dict:
+    """Run (or fetch) the edit for this image: working-res src, edit, change mask."""
+    store = cache.setdefault("_wm_gen", {})
+    # ADDED 3.5 TO THE CACHE KEY SO IT FORCES A RE-RUN
+    key = (GEN_MODEL_ID, GEN_PROMPT, GEN_STEPS, GEN_MAX_MEGAPIXELS, GEN_SEED, 3.5)
+    if key in store:
+        return store[key]
+    pipe = _ensure_gen()
+    h, w = rgb.shape[:2]
+    H, W = _gen_size(h, w, GEN_MAX_MEGAPIXELS)
+    interp = cv2.INTER_AREA if H * W < h * w else cv2.INTER_CUBIC
+    src = cv2.resize(rgb, (W, H), interpolation=interp)
+
+    gen_args = dict(image=Image.fromarray(src), prompt=GEN_PROMPT,
+                    guidance_scale=1, num_inference_steps=GEN_STEPS,
+                    generator=torch.Generator("cpu").manual_seed(GEN_SEED))
+
+    with torch.inference_mode():
+        try:
+            out = pipe(**gen_args).images[0]
+        except TypeError:
+            out = pipe(**gen_args).images[0]
+
+    gen = np.asarray(out.convert("RGB"))
+    if gen.shape[:2] != (H, W):
+        gen = cv2.resize(gen, (W, H), interpolation=cv2.INTER_CUBIC)
+    mask, gen_fixed = _change_mask(src, gen)
+    res = {"src": src, "gen": gen_fixed, "mask": mask, "coverage": float(mask.mean())}
+    print(f"[FLUX.2 klein] {W}x{H}, changed {100 * res['coverage']:.1f}% of the image")
+    store[key] = res
+    return res
+
+
+def _generative_detection(rgb: np.ndarray, cache: dict, max_cover: float = 0.6):
+    """Full-resolution (padded_mask, stroke_width, stroke_mask) from the edit."""
+    res = _generative_result(rgb, cache)
+    if res["coverage"] > max_cover:
+        raise RuntimeError(f"edit changed {100 * res['coverage']:.0f}% of the image")
+    h, w = rgb.shape[:2]
+    tight = cv2.resize(res["mask"].astype(np.float32), (w, h),
+                       interpolation=cv2.INTER_LINEAR) > 0.5
+    scale = max(h / res["mask"].shape[0], w / res["mask"].shape[1])
+    pad = int(np.clip(math.ceil(scale) + 1, 2, 8))
+    padded = cv2.dilate(tight.astype(np.uint8),
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1)))
+    dt = cv2.distanceTransform(tight.astype(np.uint8), cv2.DIST_L2, 3)
+    stroke = float(2.0 * np.percentile(dt[tight], 75)) if tight.any() else 1.0
+    return padded * 255, max(1.0, stroke), tight.astype(np.uint8) * 255
+
+
+def attack_ai_generative(wm_image, ctx=None):
+    """Instruction-based removal (FLUX.2 klein) composited onto the original pixels."""
+    rgb = _rgb_u8(wm_image)
+    if device.type != "cuda" and not GEN_ALLOW_CPU:
+        return Image.fromarray(rgb)
+    try:
+        res = _generative_result(rgb, _image_cache(rgb, ctx))
+    except Exception as e:
+        print(f"[FLUX.2 klein] Error: {e}")
+        return Image.fromarray(rgb)
+
+    h, w = rgb.shape[:2]
+    gen_full = cv2.resize(res["gen"], (w, h), interpolation=cv2.INTER_CUBIC)
+
+    return Image.fromarray(np.clip(np.rint(gen_full), 0, 255).astype(np.uint8))
 
 
 # ==============================================================================
 # ATTACKS REGISTRY
 # ==============================================================================
 _ATTACKS_RAW = {
-    "Inpaint (blind)":    lambda wm, ctx: attack_inpaint_blind(wm),
-    "Unblend":            lambda wm, ctx: attack_unblend_hybrid(wm),
-    "AI (LaMa)":          lambda wm, ctx: attack_ai_simple_lama(wm, ctx),
-    "AI (LaMa Guided)":   lambda wm, ctx: attack_ai_lama_guided(wm, ctx),
-    "AI (LaMa Residual)": lambda wm, ctx: attack_ai_lama_residual(wm, ctx),
+    #"Inpaint (blind)":     lambda wm, ctx: attack_inpaint_blind(wm),
+    #"Unblend":             lambda wm, ctx: attack_unblend_hybrid(wm),
+    #"AI (LaMa)":           lambda wm, ctx: attack_ai_simple_lama(wm, ctx),
+    #"AI (LaMa + Unblend)": lambda wm, ctx: attack_ai_lama_unblend(wm, ctx),
 }
+
+if importlib.util.find_spec("diffusers") is not None:
+    _ATTACKS_RAW["AI (FLUX.2 klein)"] = lambda wm, ctx: attack_ai_generative(wm, ctx)
+else:
+    print("[FLUX.2 klein] diffusers not installed")
 
 
 def _timed(name, fn):
@@ -406,3 +837,17 @@ def _timed(name, fn):
 
 
 ATTACKS = {k: _timed(k, v) for k, v in _ATTACKS_RAW.items()}
+
+
+def prepare(only=None):
+    """Warm up any models this process will use. Safe to call multiple times.
+
+    Cheap when the model isn't installed or isn't usable on this machine; loud
+    when a load fails so the caller can decide what to do.
+    """
+    names = list(ATTACKS) if only is None else list(only)
+    if "AI (FLUX.2 klein)" in names and _generative_usable():
+        try:
+            _ensure_gen()
+        except Exception as e:
+            print(f"[FLUX.2 klein] prepare failed: {e}")
